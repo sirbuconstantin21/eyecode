@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EyeCode - Optischer Code für Barrierefreiheit</title>
+    <style>
+        :root {
+            --bg: #0f0f11;
+            --card: #1c1c21;
+            --neon-yellow: #ccff00;
+            --neon-cyan: #00f0ff;
+            --neon-orange: #ff6b00;
+            --text: #ffffff;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+        body { background: var(--bg); color: var(--text); display: flex; flex-direction: column; align-items: center; padding: 20px; min-height: 100vh; }
+        h1 { color: var(--neon-yellow); margin-bottom: 5px; font-size: 1.8rem; text-align: center; }
+        p.subtitle { color: #aaa; margin-bottom: 20px; text-align: center; font-size: 0.95rem; }
+        .tabs { display: flex; gap: 10px; margin-bottom: 20px; width: 100%; max-width: 500px; }
+        button {
+            flex: 1; padding: 15px; font-size: 1rem; font-weight: bold; border: none; border-radius: 10px;
+            cursor: pointer; transition: 0.2s; background: var(--card); color: var(--text); border: 2px solid #333;
+        }
+        button.active { background: var(--neon-yellow); color: #000; border-color: var(--neon-yellow); }
+        button.action-btn { background: var(--neon-cyan); color: #000; width: 100%; margin-top: 15px; border: none; }
+        .panel { display: none; width: 100%; max-width: 500px; background: var(--card); padding: 20px; border-radius: 16px; flex-direction: column; align-items: center; }
+        .panel.active { display: flex; }
+        
+        /* Generator */
+        input[type="text"] {
+            width: 100%; padding: 12px; border-radius: 8px; border: 2px solid #444; background: #000;
+            color: var(--neon-yellow); font-size: 1rem; margin-bottom: 15px;
+        }
+        canvas#eyeCanvas { background: #000; border-radius: 12px; max-width: 100%; height: auto; border: 2px solid #333; }
+        
+        /* Scanner */
+        .video-wrapper { position: relative; width: 100%; aspect-ratio: 1/1; background: #000; border-radius: 12px; overflow: hidden; }
+        video, canvas#overlayCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+        #statusBox {
+            margin-top: 15px; padding: 15px; width: 100%; border-radius: 10px; background: #000;
+            text-align: center; font-size: 1.2rem; font-weight: bold; color: var(--neon-yellow); border: 1px solid #333;
+        }
+        .calibration { margin-top: 15px; width: 100%; font-size: 0.85rem; color: #bbb; display: flex; justify-content: space-between; align-items: center; }
+        .calibration input { width: 80px; padding: 5px; background: #000; color: #fff; border: 1px solid #555; border-radius: 5px; text-align: center; }
+        footer { margin-top: auto; padding-top: 25px; font-size: 0.8rem; color: #666; text-align: center; }
+    </style>
+</head>
+<body>
+
+    <h1>👁️ EyeCode</h1>
+    <p class="subtitle">Hexagonales optisches System & Sprach-Entfernungserkennung</p>
+
+    <div class="tabs">
+        <button id="tabScan" class="active" onclick="switchTab('scan')" aria-label="Kamera-Scanner Modus">📷 Kamera-Scanner</button>
+        <button id="tabGen" onclick="switchTab('gen')" aria-label="Code-Generator Modus">⚙️ Code-Generator</button>
+    </div>
+
+    <!-- SCANNER BEREICH -->
+    <div id="panelScan" class="panel active">
+        <div class="video-wrapper">
+            <video id="video" playsinline autoplay muted></video>
+            <canvas id="overlayCanvas"></canvas>
+        </div>
+        <div id="statusBox" aria-live="polite">Tippen Sie auf die Taste, um die Kamera zu starten</div>
+        <button id="startCamBtn" class="action-btn" onclick="startCamera()">Scan & Sprachausgabe starten</button>
+        
+        <div class="calibration">
+            <label for="realWidthInput">Physische Code-Größe (cm):</label>
+            <input type="number" id="realWidthInput" value="3.0" step="0.1" min="0.5">
+        </div>
+    </div>
+
+    <!-- GENERATOR BEREICH -->
+    <div id="panelGen" class="panel">
+        <input type="text" id="codeData" placeholder="Text oder Standort-ID eingeben (z.B. Eingangstuer)" value="ZUGANG-01" oninput="generateEyeCode()">
+        <canvas id="eyeCanvas" width="600" height="600"></canvas>
+        <button class="action-btn" onclick="downloadCode()">⬇️ Code herunterladen (PNG 3x3 cm druckbar)</button>
+    </div>
+
+    <footer>© 2026 EyeCode. Alle Rechte vorbehalten.</footer>
+
+<script>
+/* ==========================================================================
+   1. SPRACHSYNTHESE (Web Speech API - Deutsch)
+   ========================================================================== */
+let lastSpokenTime = 0;
+function speak(text, force = false) {
+    const now = Date.now();
+    // Spricht maximal einmal alle 2,2 Sekunden, um Überlappungen zu vermeiden
+    if (!force && now - lastSpokenTime < 2200) return;
+    lastSpokenTime = now;
+
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'de-DE';
+    utterance.rate = 1.05;
+    window.speechSynthesis.speak(utterance);
+}
+
+/* ==========================================================================
+   2. NAVIGATION DER BENUTZEROBERFLÄCHE
+   ========================================================================== */
+function switchTab(tab) {
+    document.getElementById('tabScan').classList.toggle('active', tab === 'scan');
+    document.getElementById('tabGen').classList.toggle('active', tab === 'gen');
+    document.getElementById('panelScan').classList.toggle('active', tab === 'scan');
+    document.getElementById('panelGen').classList.toggle('active', tab === 'gen');
+    if (tab === 'gen') generateEyeCode();
+}
+
+/* ==========================================================================
+   3. GENERATOR FÜR HEXAGONALEN AUGEN-CODE + FIDUCIAL-MARKER
+   ========================================================================== */
+function generateEyeCode() {
+    const canvas = document.getElementById('eyeCanvas');
+    const ctx = canvas.getContext('2d');
+    const text = document.getElementById('codeData').value || "EYE";
+    const size = canvas.width;
+
+    // Mattschwarzer Hintergrund (Quiet Zone)
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0, 0, size, size);
+
+    // Einfacher Hash aus dem Text für die Variation der Daten-Hexagone
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) hash = ((hash << 5) - hash) + text.charCodeAt(i);
+
+    // Zeichnen des hexagonalen Gitters in Augenform
+    const hexRadius = 14;
+    const hexWidth = Math.sqrt(3) * hexRadius;
+    const hexHeight = 2 * hexRadius;
+    const cx = size / 2;
+    const cy = size / 2;
+
+    for (let row = 4; row < 24; row++) {
+        for (let col = 3; col < 22; col++) {
+            const x = col * hexWidth + (row % 2 === 0 ? hexWidth / 2 : 0) + 15;
+            const y = row * (hexHeight * 0.75) + 15;
+
+            // Gleichung der Augenkontur (Mandelform)
+            const nx = (x - cx) / 210;
+            const ny = (y - cy) / 115;
+            const eyeShape = (nx * nx) + (ny * ny) + 0.35 * Math.abs(nx) * Math.abs(ny);
+            const distFromCenter = Math.hypot(x - cx, y - cy);
+
+            if (eyeShape <= 1.0) {
+                let color = '#ccff00'; // Sklera (Reflektierendes Neongelb)
+
+                if (distFromCenter < 36) {
+                    // Zentrale Pupille (Intensives Orange + Cyan-Punkt)
+                    color = distFromCenter < 14 ? '#00f0ff' : '#ff6b00';
+                } else if (distFromCenter < 82) {
+                    // Iris (Reflektierendes Cyan)
+                    color = '#00f0ff';
+                } else {
+                    // Datenpixel in der Augensklera
+                    const bit = Math.abs((hash >> ((row + col) % 16)) & 1);
+                    color = bit ? '#ccff00' : '#ff6b00';
+                }
+                drawHexagon(ctx, x, y, hexRadius - 1.5, color);
+            }
+        }
+    }
+
+    // Zeichnen der 4 konzentrischen Fiducial-Marker in den Ecken (für Entfernungsberechnung)
+    const margin = 75;
+    const corners = [
+        [margin, margin],
+        [size - margin, margin],
+        [margin, size - margin],
+        [size - margin, size - margin]
+    ];
+    corners.forEach(([mx, my]) => drawFiducialMarker(ctx, mx, my, 46));
+}
+
+function drawHexagon(ctx, x, y, r, color) {
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+        const angle = (Math.PI / 3) * i - Math.PI / 6;
+        const px = x + r * Math.cos(angle);
+        const py = y + r * Math.sin(angle);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+}
+
+function drawFiducialMarker(ctx, x, y, r) {
+    // Äußerer Ring Neongelb
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = '#ccff00'; ctx.fill();
+    // Mittlerer Ring Schwarz
+    ctx.beginPath(); ctx.arc(x, y, r * 0.65, 0, Math.PI * 2);
+    ctx.fillStyle = '#050505'; ctx.fill();
+    // Zentrum Neongelb
+    ctx.beginPath(); ctx.arc(x, y, r * 0.32, 0, Math.PI * 2);
+    ctx.fillStyle = '#ccff00'; ctx.fill();
+}
+
+function downloadCode() {
+    const link = document.createElement('a');
+    link.download = `EyeCode_${document.getElementById('codeData').value || 'Code'}.png`;
+    link.href = document.getElementById('eyeCanvas').toDataURL('image/png');
+    link.click();
+}
+
+/* ==========================================================================
+   4. COMPUTER-VISION-ENGINE & ENTFERNUNGSBERECHNUNG (Projektive Geometrie)
+   Formel: D = (W_real * F_pixel) / P_breite
+   ========================================================================== */
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlayCanvas');
