@@ -41,7 +41,7 @@
             margin-top: 15px; padding: 15px; width: 100%; border-radius: 10px; background: #000;
             text-align: center; font-size: 1.2rem; font-weight: bold; color: var(--neon-yellow); border: 1px solid #333;
         }
-        .calibration { margin-top: 15px; width: 100%; font-size: 0.85rem; color: #bbb; display: flex; justify-content: space-between; align-items: center; }
+        .calibration { margin-top: 15px; width: 100%; font-size: 0.85rem; color: #bbb; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
         .calibration input { width: 80px; padding: 5px; background: #000; color: #fff; border: 1px solid #555; border-radius: 5px; text-align: center; }
         footer { margin-top: auto; padding-top: 25px; font-size: 0.8rem; color: #666; text-align: center; }
     </style>
@@ -69,6 +69,10 @@
             <label for="realWidthInput">Physische Code-Größe (cm):</label>
             <input type="number" id="realWidthInput" value="3.0" step="0.1" min="0.5">
         </div>
+        <div class="calibration">
+            <label for="focalInput">Kamera-Faktor (Fokal-Kalibrierung):</label>
+            <input type="number" id="focalInput" value="620" step="10" min="200">
+        </div>
     </div>
 
     <!-- GENERATOR BEREICH -->
@@ -87,7 +91,6 @@
 let lastSpokenTime = 0;
 function speak(text, force = false) {
     const now = Date.now();
-    // Spricht maximal einmal alle 2,2 Sekunden, um Überlappungen zu vermeiden
     if (!force && now - lastSpokenTime < 2200) return;
     lastSpokenTime = now;
 
@@ -164,6 +167,7 @@ function generateEyeCode() {
     }
 
     // Zeichnen der 4 konzentrischen Fiducial-Marker in den Ecken (für Entfernungsberechnung)
+    // Abstand zwischen den Marker-Zentren = 600 - 2*75 = 450px (75% der Gesamtbreite)
     const margin = 75;
     const corners = [
         [margin, margin],
@@ -209,7 +213,225 @@ function downloadCode() {
 
 /* ==========================================================================
    4. COMPUTER-VISION-ENGINE & ENTFERNUNGSBERECHNUNG (Projektive Geometrie)
-   Formel: D = (W_real * F_pixel) / P_breite
+   Formel: D = (W_real_marker * F_pixel) / P_breite
    ========================================================================== */
 const video = document.getElementById('video');
 const overlay = document.getElementById('overlayCanvas');
+const overlayCtx = overlay.getContext('2d', { willReadFrequently: true });
+const statusBox = document.getElementById('statusBox');
+
+// Offscreen-Canvas für schnelle Pixel-Analyse (320x320)
+const procCanvas = document.createElement('canvas');
+const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+const PROC_SIZE = 320;
+procCanvas.width = PROC_SIZE;
+procCanvas.height = PROC_SIZE;
+
+let isScanning = false;
+let distanceHistory = []; // Gleitender Mittelwert für stabile Messwerte
+
+async function startCamera() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 640 } },
+            audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        overlay.width = PROC_SIZE;
+        overlay.height = PROC_SIZE;
+        isScanning = true;
+
+        document.getElementById('startCamBtn').style.display = 'none';
+        statusBox.textContent = "Kamera aktiv – Suche nach EyeCode...";
+        speak("Kamera aktiviert. Suche nach optischem Code.", true);
+
+        requestAnimationFrame(processFrame);
+    } catch (err) {
+        statusBox.textContent = "Kamerafehler: Bitte Zugriff erlauben (HTTPS erforderlich).";
+        statusBox.style.color = "#ff6b00";
+        console.error(err);
+    }
+}
+
+function processFrame() {
+    if (!isScanning) return;
+
+    if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        // 1. Quadratischen Bildausschnitt aus der Kameramitte extrahieren
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const side = Math.min(vw, vh);
+        const sx = (vw - side) / 2;
+        const sy = (vh - side) / 2;
+
+        procCtx.drawImage(video, sx, sy, side, side, 0, 0, PROC_SIZE, PROC_SIZE);
+        overlayCtx.clearRect(0, 0, PROC_SIZE, PROC_SIZE);
+
+        const imgData = procCtx.getImageData(0, 0, PROC_SIZE, PROC_SIZE).data;
+
+        // 2. Farbsegmentierung: Suche nach Neongelb (Fiducial-Marker) & Cyan (Iris-Zentrum)
+        const yellowPoints = [];
+        let cyanSumX = 0, cyanSumY = 0, cyanCount = 0;
+
+        // Abtastung alle 2 Pixel für maximale Echtzeit-Performance
+        for (let y = 0; y < PROC_SIZE; y += 2) {
+            for (let x = 0; x < PROC_SIZE; x += 2) {
+                const idx = (y * PROC_SIZE + x) * 4;
+                const r = imgData[idx];
+                const g = imgData[idx + 1];
+                const b = imgData[idx + 2];
+
+                // Erkennung Neongelb (#ccff00 -> hohes R & G, niedriges B)
+                if (r > 135 && g > 165 && b < 110 && (g - b) > 85) {
+                    yellowPoints.push({ x, y });
+                }
+                // Erkennung Cyan (#00f0ff -> niedriges R, hohes G & B)
+                else if (r < 110 && g > 155 && b > 165 && (b - r) > 75) {
+                    cyanSumX += x;
+                    cyanSumY += y;
+                    cyanCount++;
+                }
+            }
+        }
+
+        // 3. Wenn das Auge (Cyan-Iris) und Marker-Kandidaten sichtbar sind
+        if (cyanCount > 12 && yellowPoints.length > 25) {
+            const eyeCenter = { x: cyanSumX / cyanCount, y: cyanSumY / cyanCount };
+
+            // Iris-Zentrum visuell markieren
+            overlayCtx.beginPath();
+            overlayCtx.arc(eyeCenter.x, eyeCenter.y, 8, 0, Math.PI * 2);
+            overlayCtx.fillStyle = '#00f0ff';
+            overlayCtx.fill();
+
+            // Aufteilung der gelben Punkte in die 4 Quadranten relativ zum Augenzentrum
+            const quadrants = [[], [], [], []]; // TL, TR, BL, BR
+            for (const pt of yellowPoints) {
+                const dx = pt.x - eyeCenter.x;
+                const dy = pt.y - eyeCenter.y;
+                const dist = Math.hypot(dx, dy);
+
+                // Sklera-Pixel direkt im Auge ausschließen, nur äußere Eck-Marker erfassen
+                if (dist > 22) {
+                    const qIdx = (dy >= 0 ? 2 : 0) + (dx >= 0 ? 1 : 0);
+                    quadrants[qIdx].push(pt);
+                }
+            }
+
+            // Zentroide der 4 Eck-Marker berechnen
+            const markers = quadrants.map(pts => {
+                if (pts.length < 5) return null;
+                let sx = 0, sy = 0;
+                for (const p of pts) { sx += p.x; sy += p.y; }
+                return { x: sx / pts.length, y: sy / pts.length };
+            });
+
+            // Prüfen, ob alle 4 Fiducial-Marker erkannt wurden
+            if (markers.every(m => m !== null)) {
+                const [tl, tr, bl, br] = markers;
+
+                // Seitenlängen zwischen den 4 Markern in Pixeln messen
+                const topWidth = Math.hypot(tr.x - tl.x, tr.y - tl.y);
+                const bottomWidth = Math.hypot(br.x - bl.x, br.y - bl.y);
+                const leftHeight = Math.hypot(bl.x - tl.x, bl.y - tl.y);
+                const rightHeight = Math.hypot(br.x - tr.x, br.y - tr.y);
+
+                // Durchschnittliche Pixel-Breite des Marker-Quadrats
+                const avgPixelSpan = (topWidth + bottomWidth + leftHeight + rightHeight) / 4;
+
+                // Geometrische Plausibilitätsprüfung (Quadrat-Proportionen)
+                const ratio = Math.max(topWidth, leftHeight) / Math.max(1, Math.min(topWidth, leftHeight));
+
+                if (avgPixelSpan > 35 && ratio < 1.45) {
+                    // Begrenzungsrahmen & Marker im Overlay zeichnen
+                    drawScannerHUD(tl, tr, br, bl);
+
+                    // 4. ENTFERNUNGSBERECHNUNG (Projektive Geometrie)
+                    const totalCodeCm = parseFloat(document.getElementById('realWidthInput').value) || 3.0;
+                    const focalPx = parseFloat(document.getElementById('focalInput').value) || 620;
+
+                    // Im Generator sitzen die Marker bei 75px und 525px auf einer 600px Leinwand -> 450/600 = 0.75
+                    const realMarkerSpanCm = totalCodeCm * 0.75;
+
+                    // D = (W_real * F_pixel) / P_breite
+                    const rawDistanceCm = (realMarkerSpanCm * focalPx) / avgPixelSpan;
+
+                    // Glättung über die letzten 6 Messungen
+                    distanceHistory.push(rawDistanceCm);
+                    if (distanceHistory.length > 6) distanceHistory.shift();
+                    const smoothCm = distanceHistory.reduce((a, b) => a + b, 0) / distanceHistory.length;
+
+                    updateDistanceOutput(smoothCm);
+                }
+            } else {
+                resetStatusIfLost();
+            }
+        } else {
+            resetStatusIfLost();
+        }
+    }
+
+    requestAnimationFrame(processFrame);
+}
+
+function drawScannerHUD(tl, tr, br, bl) {
+    // Rahmen zwischen den 4 Markern zeichnen
+    overlayCtx.strokeStyle = '#ccff00';
+    overlayCtx.lineWidth = 3;
+    overlayCtx.beginPath();
+    overlayCtx.moveTo(tl.x, tl.y);
+    overlayCtx.lineTo(tr.x, tr.y);
+    overlayCtx.lineTo(br.x, br.y);
+    overlayCtx.lineTo(bl.x, bl.y);
+    overlayCtx.closePath();
+    overlayCtx.stroke();
+
+    // Fadenkreuze auf jedem erkannten Marker
+    [tl, tr, br, bl].forEach(m => {
+        overlayCtx.beginPath();
+        overlayCtx.arc(m.x, m.y, 7, 0, Math.PI * 2);
+        overlayCtx.fillStyle = '#ff6b00';
+        overlayCtx.fill();
+        overlayCtx.strokeStyle = '#ffffff';
+        overlayCtx.lineWidth = 2;
+        overlayCtx.stroke();
+    });
+}
+
+function updateDistanceOutput(distCm) {
+    let displayStr = "";
+    let speechStr = "";
+
+    if (distCm < 100) {
+        const cmRounded = Math.round(distCm);
+        displayStr = `Entfernung: ${cmRounded} cm`;
+        speechStr = `EyeCode erkannt. Entfernung ${cmRounded} Zentimeter.`;
+    } else {
+        const meters = (distCm / 100).toFixed(2);
+        displayStr = `Entfernung: ${meters} m`;
+        speechStr = `EyeCode erkannt. Entfernung ${meters.replace('.', ' Komma ')} Meter.`;
+    }
+
+    statusBox.textContent = displayStr;
+    statusBox.style.color = "#ccff00";
+    speak(speechStr);
+}
+
+let lostFrames = 0;
+function resetStatusIfLost() {
+    lostFrames++;
+    if (lostFrames > 25) {
+        distanceHistory = [];
+        statusBox.textContent = "Suche nach EyeCode...";
+        statusBox.style.color = "#aaa";
+        lostFrames = 0;
+    }
+}
+
+// Initialen Code im Generator vorbereiten
+generateEyeCode();
+</script>
+</body>
+</html>
